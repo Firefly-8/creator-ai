@@ -198,6 +198,33 @@
               </button>
               <b>Choose an occasion</b>
             </div>
+
+            <!-- 不知道选哪个？用一句话描述，AI 推荐场合 + 画风。
+                 这是引导功能，不扣创作额度（后端只做速率限制）。 -->
+            <div class="ck-suggest">
+              <input
+                v-model="suggestText"
+                class="ck-suggest__input"
+                type="text"
+                data-testid="cards-suggest-input"
+                placeholder="Or describe it — e.g. my mum turns 70, she loves gardening"
+                :disabled="suggesting"
+                @keyup.enter="askSuggest"
+              >
+              <button
+                type="button"
+                class="ck-suggest__btn"
+                data-testid="cards-suggest-btn"
+                :disabled="suggesting || suggestText.trim().length < 3"
+                @click="askSuggest"
+              >
+                <span v-if="suggesting" class="ck-suggest__spin" aria-hidden="true" />
+                {{ suggesting ? 'Thinking…' : 'Suggest' }}
+              </button>
+            </div>
+            <p v-if="suggestError" class="ck-suggest__msg">{{ suggestError }}</p>
+            <p v-else-if="suggestNote" class="ck-suggest__msg ck-suggest__msg--ok">{{ suggestNote }}</p>
+
             <div class="ck-tabs">
               <button
                 v-for="g in SCENARIO_GROUPS"
@@ -1009,6 +1036,62 @@ function pickBestMatch() {
   closeSub()
 }
 
+/* ---- 一句话推荐场合与画风 ----------------------------------------
+   为什么放在场合子页：19 个场景要先过 6 个分组再在组内目视找一遍，
+   新用户经常卡在这一步。用一句话描述可以直接落到场景 + 画风。
+
+   ⚠️ 不扣创作额度（后端只做 KV 速率限制）—— 引导功能先扣一次额度会直接劝退。
+   ⚠️ 模型给的结果必须在可用画风里校验：有照片时只能挑 i2iSafe 的，
+      后端已经过滤过一遍，这里再用 stylesForScenario 兜一次。 */
+const suggestText = ref('')
+const suggesting = ref(false)
+const suggestNote = ref('')
+const suggestError = ref('')
+
+async function askSuggest() {
+  const description = suggestText.value.trim()
+  if (description.length < 3 || suggesting.value) return
+  suggesting.value = true
+  suggestError.value = ''
+  suggestNote.value = ''
+
+  try {
+    const res = await $fetch<{
+      suggestion: { scenarioId: string; styleIds: string[]; reason: string } | null
+      reason?: string
+    }>('/api/cards/suggest', { method: 'POST', body: { description } })
+
+    if (!res.suggestion) {
+      suggestError.value = 'Could not tell from that — pick an occasion below.'
+      return
+    }
+
+    const chosen = IMAGE_SCENARIOS.find(s => s.id === res.suggestion!.scenarioId)
+    if (!chosen) {
+      suggestError.value = 'Could not tell from that — pick an occasion below.'
+      return
+    }
+
+    group.value = chosen.group
+    // pickScenario 会顺手选好默认画风并退回主屏
+    pickScenario(chosen)
+
+    // 覆盖成推荐的画风 —— 但只在「当前可用」的画风里挑
+    const usable = stylesForScenario(chosen, !!uploadId.value || !!photoFile.value)
+    const picked = res.suggestion.styleIds.find(id => usable.some(s => s.id === id))
+    if (picked) style.value = picked
+
+    if (res.suggestion.reason) suggestNote.value = res.suggestion.reason
+  } catch (err: any) {
+    const status = err?.statusCode || err?.status
+    if (status === 401) suggestError.value = 'Sign in to use suggestions.'
+    else if (status === 429) suggestError.value = 'Too many requests — try again in a minute.'
+    else suggestError.value = 'Suggestion is unavailable right now — pick an occasion below.'
+  } finally {
+    suggesting.value = false
+  }
+}
+
 function pickScenario(sc: ImageScenarioDef) {
   scenario.value = sc
   messageOptions.value = sc.presetMessages ? [...sc.presetMessages] : []
@@ -1758,6 +1841,69 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .ck-sub__back:hover { text-decoration: underline; }
+.ck-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.2rem 0 0.9rem;
+}
+.ck-suggest__input {
+  background: var(--ck-white);
+  border: 1px solid var(--ck-line);
+  border-radius: 0.6rem;
+  color: var(--ck-ink);
+  flex: 1 1 16rem;
+  font-family: inherit;
+  font-size: 0.875rem;
+  min-width: 0;
+  padding: 0.6rem 0.8rem;
+}
+.ck-suggest__input:focus {
+  border-color: var(--ck-coral);
+  outline: none;
+}
+.ck-suggest__btn {
+  align-items: center;
+  background: var(--ck-coral);
+  border: 1px solid var(--ck-coral);
+  border-radius: 0.6rem;
+  color: #fff;
+  cursor: pointer;
+  display: inline-flex;
+  font-family: inherit;
+  font-size: 0.875rem;
+  font-weight: 700;
+  gap: 0.35rem;
+  padding: 0.6rem 1rem;
+}
+.ck-suggest__btn:hover:not(:disabled) {
+  background: var(--ck-coral-deep);
+  border-color: var(--ck-coral-deep);
+}
+.ck-suggest__btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+.ck-suggest__spin {
+  animation: ck-suggest-spin 0.7s linear infinite;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-radius: 50%;
+  border-top-color: #fff;
+  height: 12px;
+  width: 12px;
+}
+@keyframes ck-suggest-spin {
+  to { transform: rotate(360deg); }
+}
+.ck-suggest__msg {
+  color: var(--ck-coral-deep);
+  font-size: 0.8125rem;
+  margin: -0.5rem 0 0.9rem;
+}
+.ck-suggest__msg--ok {
+  color: #2f4034;
+}
+
 .ck-sub__note { margin: 0.9rem 0 0; font-size: 0.78rem; color: var(--ck-ink-2); }
 .ck-sub__done { width: 100%; margin-top: 1rem; }
 

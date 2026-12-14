@@ -7,6 +7,12 @@
  *   2) 只有检索有把握才调模型，并把检索到的事实作为唯一上下文。
  *   模型挂了的话，直接返回检索到的原文（不编、也不让用户对着报错）。
  *
+ * ⚠️ 为什么**不扣**用户的 text 额度：
+ *   免费档每天只有 3~10 次 text 额度，而这份额度是给「写贺卡祝词」用的。
+ *   如果问「能印多大」也要扣一次，用户问三个问题就没法让 AI 写祝词了 ——
+ *   帮助问答是降低客服成本的功能，不该抢创作额度。
+ *   防滥用改用 KV 速率限制（10 次/分钟 + 100 次/小时）。
+ *
  * 为什么不回答就调模型：
  *   这个产品的规则有大量反直觉细节（注册累计 3 次不重置、免费 1024px 带水印、
  *   承诺 16×20 实际导不出）。模型只靠训练知识一定会答错 —— 拒答比胡答好。
@@ -16,7 +22,7 @@ import { searchHelpFacts, hasConfidentMatch } from '../../../utils/helpSearch'
 import { chatCompletion } from '../../utils/minimax'
 import { HELP_ANSWER_PROMPT } from '../../prompts'
 import { getDecryptedApiKey } from '../../utils/secureConfig'
-import { consumeDailyQuota, refundDailyQuota } from '../../utils/daily-usage'
+import { rateLimitMiddleware } from '../../utils/rate-limit'
 import { recordGenerationFailure } from '../../utils/failure-monitor'
 
 const NO_MATCH_ANSWER =
@@ -29,6 +35,9 @@ export default defineEventHandler(async (event) => {
   const body = await readBody(event).catch(() => ({}) as any)
   const question = String(body?.question || '').trim().slice(0, 300)
   if (!question) throw createError({ statusCode: 400, statusMessage: 'question is required' })
+
+  // 只做速率限制，不消耗创作额度
+  await rateLimitMiddleware(event, 'api')
 
   const matches = searchHelpFacts(question, 3)
 
@@ -43,12 +52,8 @@ export default defineEventHandler(async (event) => {
     category: m.fact.category,
   }))
 
-  // 走到这里才算一次文本额度
-  await consumeDailyQuota(event, auth.uid, 'text')
-
   const apiKey = await getDecryptedApiKey()
   if (!apiKey) {
-    await refundDailyQuota(event, auth.uid, 'text')
     throw createError({ statusCode: 503, statusMessage: 'Help service is not configured' })
   }
 
@@ -83,8 +88,7 @@ export default defineEventHandler(async (event) => {
       error: err,
     }).catch((e) => console.error('[failure-monitor] 记录失败出错:', e))
 
-    // 退款 + 降级：直接给检索到的最相关原文，比报错有用
-    await refundDailyQuota(event, auth.uid, 'text')
+    // 降级：直接给检索到的最相关原文，比报错有用
     return {
       answer: matches[0].fact.answer,
       sources,

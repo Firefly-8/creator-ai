@@ -43,6 +43,27 @@ const BURNS_CREDITS = [
   'generateLyrics',
 ]
 
+/**
+ * 引导 / 支持类端点 —— 真的调模型，但**不占用户的创作额度**。
+ *
+ * 为什么不占用额度（2026-12-14 加入）：
+ *   免费档每天只有 3~10 次 text 额度，而这份额度是给「写贺卡祝词」用的。
+ *   如果问一句「能印多大」、或者让系统帮忙挑个场合，都要扣一次，
+ *   用户问三个问题就没法让 AI 写祝词了 ——
+ *   帮助问答和场景推荐是降低客服成本 / 降低选择门槛的功能，
+ *   抢创作额度会直接伤害转化。
+ *
+ * 但**绝不能因此没有闸门** —— 它们照样烧 MiniMax 的真金白银。
+ * 所以要求规则是二选一（下面断言强制执行）：
+ *   要么走额度闸门（consumeQuota / consumeDailyQuota）
+ *   要么走 KV 速率限制（rateLimitMiddleware，10 次/分钟 + 100 次/小时）
+ * 两者都没有 = 白嫖口子，测试失败。
+ */
+const RATE_LIMITED_SUPPORT = new Set([
+  'server/api/help/ask.post.ts',
+  'server/api/cards/suggest.post.ts',
+])
+
 /** 纯只读、不烧额度的端点 */
 const NO_CREDIT_BURDEN = new Set([
   'server/api/health.get.ts',
@@ -64,7 +85,20 @@ describe('每日额度闸门', () => {
     const burns = BURNS_CREDITS.some(k => src.includes(k))
     if (!burns) return
 
-    // 必须扣额度（consumeQuota 是带 units 的新接口，consumeDailyQuota 是兼容包装）
+    // 引导/支持类端点：不占创作额度，但必须有速率限制兜底
+    if (RATE_LIMITED_SUPPORT.has(file)) {
+      expect(
+        src.includes('rateLimitMiddleware'),
+        `${file} 是引导类端点，不扣额度就必须走 rateLimitMiddleware —— 否则是无闸门的烧钱口`,
+      ).toBe(true)
+      expect(
+        src.includes('auth?.uid') || src.includes('auth.uid'),
+        `${file} 缺少显式的登录检查`,
+      ).toBe(true)
+      return
+    }
+
+    // 其余烧额度的端点：必须扣额度（consumeQuota 带 units，consumeDailyQuota 是兼容包装）
     expect(
       src.includes('consumeQuota') || src.includes('consumeDailyQuota'),
       `${file} 会烧 MiniMax 额度但没调用 consumeQuota/consumeDailyQuota —— 白嫖口子`,

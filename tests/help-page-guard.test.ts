@@ -70,18 +70,18 @@ describe('帮助页功能结构', () => {
     expect(src).toContain('statusCode: 401')
     expect(src).toContain('hasConfidentMatch')
     expect(src).toContain('NO_MATCH_ANSWER')
-    // 拒答分支必须出现在 consumeDailyQuota 之前（不烧额度）
-    const refuseAt = src.indexOf('hasConfidentMatch(matches)')
-    // 用 'await consumeDailyQuota' 定位调用处 —— 直接用 'consumeDailyQuota'
-    // 会先命中顶部的 import 语句
-    const quotaAt = src.indexOf('await consumeDailyQuota')
-    expect(refuseAt).toBeGreaterThan(-1)
-    expect(quotaAt).toBeGreaterThan(refuseAt)
   })
 
-  it('模型失败时降级为返回事实原文并退回额度', () => {
+  it('帮助问答不占用创作额度（免费档 text 只有 3~10 次，要留给写祝词）', () => {
     const src = read('server/api/help/ask.post.ts')
-    expect(src).toContain('refundDailyQuota')
+    expect(src).not.toContain('await consumeDailyQuota')
+    expect(src).not.toContain('refundDailyQuota')
+    expect(src).toContain('rateLimitMiddleware')
+  })
+
+  it('模型失败时降级为返回事实原文', () => {
+    const src = read('server/api/help/ask.post.ts')
     expect(src).toContain('degraded: true')
+    expect(src).toContain('matches[0].fact.answer')
   })
 })

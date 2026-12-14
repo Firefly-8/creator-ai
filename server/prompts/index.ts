@@ -10,14 +10,23 @@
 import { CARD_MESSAGE_PROMPT } from './card-message'
 import { IMAGE_PROMPT_OPTIMIZE, IMAGE_PROMPT_BATCH, sceneSystemHint } from './image-prompts'
 import { HELP_ANSWER_PROMPT } from './help-answer'
+import { SCENARIO_SUGGEST_PROMPT } from './scenario-suggest'
 
 export { CARD_MESSAGE_PROMPT, CARD_MESSAGE_EXAMPLE_HEADER, sanitizeCardMessage } from './card-message'
 export type { CardMessageInput } from './card-message'
 export { IMAGE_PROMPT_OPTIMIZE, IMAGE_PROMPT_BATCH, sceneSystemHint } from './image-prompts'
 export { HELP_ANSWER_PROMPT } from './help-answer'
 export type { HelpAnswerInput } from './help-answer'
+export { SCENARIO_SUGGEST_PROMPT } from './scenario-suggest'
+export type { ScenarioSuggestInput, ScenarioOption } from './scenario-suggest'
 export type { ImagePromptOptimizeInput, ImagePromptBatchInput } from './image-prompts'
 
-export const ALL_PROMPTS = [CARD_MESSAGE_PROMPT, IMAGE_PROMPT_OPTIMIZE, IMAGE_PROMPT_BATCH, HELP_ANSWER_PROMPT] as const
+export const ALL_PROMPTS = [
+  CARD_MESSAGE_PROMPT,
+  IMAGE_PROMPT_OPTIMIZE,
+  IMAGE_PROMPT_BATCH,
+  HELP_ANSWER_PROMPT,
+  SCENARIO_SUGGEST_PROMPT,
+] as const
 
 export type RegisteredPromptId = (typeof ALL_PROMPTS)[number]['id']
