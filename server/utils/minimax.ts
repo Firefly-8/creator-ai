@@ -4,6 +4,8 @@
  */
 
 import { sign, verifySignature } from './crypto'
+import { IMAGE_PROMPT_OPTIMIZE, IMAGE_PROMPT_BATCH, sceneSystemHint } from '../prompts'
+import { recordLlmCall, extractUsage } from './llm-observability'
 
 export class MiniMaxError extends Error {
   statusCode: number
@@ -48,6 +50,103 @@ async function getConfig() {
 
   return { apiKey, baseUrl }
 }
+/**
+ * 统一的文本模型调用 —— 所有 chat/completions 都走这里
+ *
+ * 为什么集中：之前三处各自手写 fetch，导致
+ *   - 一处漏了 max_tokens（默认值飘）
+ *   - 一处传 aspect_ratio、函数签名收 aspectRatio（参数静默失效）
+ *   - 三处都不记 token / 延迟 / prompt 版本 → 出问题无法归因
+ *
+ * 观测失败不影响主流程（recordLlmCall 内部吞异常）。
+ */
+export interface ChatCompletionOptions {
+  event?: any
+  userId?: string
+  /** 入口标识，如 image/message */
+  endpoint: string
+  /** 我们自己的 prompt id / 版本（写进 llm_calls） */
+  promptId: string
+  promptVersion: string
+  system: string
+  user: string
+  model?: string
+  temperature?: number
+  maxTokens?: number
+}
+
+export interface ChatCompletionResult {
+  content: string
+  model: string
+  latencyMs: number
+}
+
+export async function chatCompletion(opts: ChatCompletionOptions): Promise<ChatCompletionResult> {
+  const { apiKey, baseUrl } = await getConfig()
+  const model = opts.model || 'MiniMax-M3'
+  const started = Date.now()
+
+  const body: Record<string, unknown> = {
+    model,
+    temperature: opts.temperature ?? 0.7,
+    messages: [
+      { role: 'system', content: opts.system },
+      { role: 'user', content: opts.user },
+    ],
+  }
+  if (opts.maxTokens) body.max_tokens = opts.maxTokens
+
+  const record = (input: { ok: boolean; errorCode?: number | null; latencyMs: number; inputTokens?: number | null; outputTokens?: number | null }) =>
+    recordLlmCall(opts.event, {
+      userId: opts.userId,
+      endpoint: opts.endpoint,
+      promptId: opts.promptId,
+      promptVersion: opts.promptVersion,
+      model,
+      inputTokens: input.inputTokens ?? null,
+      outputTokens: input.outputTokens ?? null,
+      latencyMs: input.latencyMs,
+      ok: input.ok,
+      errorCode: input.errorCode ?? null,
+    })
+
+  // 网络层 / 解析失败：单独兜，避免和业务错误码混在一起
+  let res: Response
+  let json: any
+  try {
+    res = await fetch(baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + apiKey,
+      },
+      body: JSON.stringify(body),
+    })
+    json = await res.json().catch(() => ({}))
+  } catch (err: any) {
+    await record({ ok: false, latencyMs: Date.now() - started, errorCode: null })
+    throw err
+  }
+
+  const latencyMs = Date.now() - started
+  const code = json?.base_resp?.status_code
+
+  if (typeof code === 'number' && code !== 0) {
+    await record({ ok: false, errorCode: code, latencyMs })
+    throw new MiniMaxError(code, json?.base_resp?.status_msg || 'MiniMax chat error')
+  }
+  if (!res.ok) {
+    await record({ ok: false, errorCode: res.status, latencyMs })
+    throw new MiniMaxError(res.status, json?.error?.message || json?.base_resp?.status_msg || 'MiniMax chat request failed')
+  }
+
+  const content = String(json?.choices?.[0]?.message?.content || '').trim()
+  const usage = extractUsage(json)
+  await record({ ok: true, latencyMs, inputTokens: usage.input, outputTokens: usage.output })
+
+  return { content, model, latencyMs }
+}
+
 
 /**
  * 生成请求签名（防止请求被篡改）
@@ -193,55 +292,33 @@ export function generateImage(payload: Record<string, unknown>) {
   })
 }
 
-export async function optimizeImagePrompt(input: {
-  prompt: string
-  scene?: string
-  aspectRatio?: string
-}): Promise<{ optimized: string; notes: string }> {
-  const sceneHint = sceneSystemHint(input.scene)
-  const { apiKey, baseUrl } = await getConfig()
-  const res = await fetch(`${baseUrl}/v1/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: 'MiniMax-M3',
-      temperature: 0.4,
-      messages: [
-        {
-          role: 'system',
-          content: `You are an expert prompt engineer for MiniMax image-01.
-Rewrite the user's rough idea into ONE high-quality image prompt.
-Rules:
-- Prefer clear English (MiniMax image-01 works well with detailed English).
-- Include subject, composition, style, lighting, materials, camera/viewpoint when useful.
-- Keep under 1400 characters.
-- Do NOT wrap in quotes. Do NOT add markdown.
-- Output JSON only: {"optimized":"...","notes":"one short Chinese tip"}
-${sceneHint}`,
-        },
-        {
-          role: 'user',
-          content: `Aspect ratio: ${input.aspectRatio || '1:1'}\nScene: ${input.scene || 'general'}\nIdea:\n${input.prompt}`,
-        },
-      ],
+export async function optimizeImagePrompt(
+  input: { prompt: string; scene?: string; aspectRatio?: string; aspect_ratio?: string },
+  meta?: { event?: any; userId?: string },
+): Promise<{ optimized: string; notes: string }> {
+  const call = await chatCompletion({
+    event: meta?.event,
+    userId: meta?.userId,
+    endpoint: 'image/optimize',
+    promptId: IMAGE_PROMPT_OPTIMIZE.id,
+    promptVersion: IMAGE_PROMPT_OPTIMIZE.version,
+    system: IMAGE_PROMPT_OPTIMIZE.buildSystem(input.scene),
+    user: IMAGE_PROMPT_OPTIMIZE.buildUser({
+      prompt: input.prompt,
+      scene: input.scene,
+      // 兼容两种写法：image/optimize 路由历史上传的是 aspect_ratio（下划线），
+      // 而函数签名是 aspectRatio —— 之前这个参数静默失效，宽高比从来没传给模型
+      aspectRatio: input.aspectRatio || input.aspect_ratio,
     }),
+    model: IMAGE_PROMPT_OPTIMIZE.model,
+    temperature: IMAGE_PROMPT_OPTIMIZE.temperature,
+    maxTokens: IMAGE_PROMPT_OPTIMIZE.maxTokens,
   })
 
-  const json = (await res.json().catch(() => ({}))) as any
-  const apiCode = json?.base_resp?.status_code
-  if (typeof apiCode === 'number' && apiCode !== 0) {
-    throw new MiniMaxError(apiCode, json?.base_resp?.status_msg || 'Chat optimize failed')
-  }
-  if (!res.ok) {
-    throw new MiniMaxError(res.status, json?.error?.message || json?.base_resp?.status_msg || 'Chat optimize failed')
-  }
-  const text = String(json?.choices?.[0]?.message?.content || '').trim()
-  const parsed = parseOptimizeJson(text)
+  const parsed = parseOptimizeJson(call.content)
   if (parsed?.optimized) return parsed
-  const cleaned = text.replace(/^```[\s\S]*?\n|```$/g, '').trim()
+
+  const cleaned = call.content.replace(/^```[\s\S]*?\n|```$/g, '').trim()
   return {
     optimized: cleaned.slice(0, 1500) || input.prompt,
     notes: 'Prompt polished with chat model',
@@ -253,72 +330,31 @@ ${sceneHint}`,
  * 批量需求拆解 — 将一句话需求拆解为 4 个不同风格的结构化 prompt
  * 沿用 optimizeImagePrompt 的结构化规范，确保每个 prompt 高质量
  */
-export async function decomposePromptToBatch(input: {
-  prompt: string
-  scene?: string
-  aspectRatio?: string
-}): Promise<{ prompts: Array<{ style: string; prompt: string; colorMood: string }>; notes: string }> {
-  const sceneHint = sceneSystemHint(input.scene)
-  const { apiKey, baseUrl } = await getConfig()
-
-  const res = await fetch(`${baseUrl}/v1/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: 'MiniMax-M3',
-      temperature: 0.7,
-      messages: [
-        {
-          role: 'system',
-          content: `You are an expert creative director and prompt engineer for MiniMax image-01.
-The user gives a rough requirement. Your job: DECOMPOSE it into 4 DISTINCT visual directions.
-Each direction must be a COMPLETE, STRUCTURED image prompt that produces a high-quality result.
-
-Prompt structure (each prompt MUST include):
-- Subject: main element and what it represents
-- Composition: layout, placement, framing, background
-- Style: specific art style (cartoon, pixel, flat vector, 3d render, hand-drawn, watercolor etc.)
-- Lighting: light direction, intensity, mood
-- Materials/Surface: texture, finish, material qualities
-- Camera/View: angle, perspective, depth of field
-- Quality: professional, high detail, sharp focus
-
-Rules:
-- Prefer clear English (MiniMax image-01 works best with detailed English).
-- Each prompt 200-800 characters — detailed but concise.
-- Each prompt SELF-CONTAINED — fully understandable alone.
-- 4 styles must be VISUALLY DISTINCT (different art directions, not just color changes).
-- Output JSON only, no markdown, no extra text.
-${sceneHint}
-
-Output format:
-{"prompts":[{"style":"中文风格名(如:卡通冒险风)","prompt":"full structured English prompt","colorMood":"warm/cool/vibrant/muted/pastel/dark etc"},...4 items...],"notes":"一句话总结这4个方向的特点"}`,
-        },
-        {
-          role: 'user',
-          content: `Aspect ratio: ${input.aspectRatio || '1:1'}\nScene: ${input.scene || 'general'}\nUser requirement:\n${input.prompt}`,
-        },
-      ],
+export async function decomposePromptToBatch(
+  input: { prompt: string; scene?: string; aspectRatio?: string; aspect_ratio?: string },
+  meta?: { event?: any; userId?: string },
+): Promise<{ prompts: Array<{ style: string; prompt: string; colorMood: string }>; notes: string }> {
+  const call = await chatCompletion({
+    event: meta?.event,
+    userId: meta?.userId,
+    endpoint: 'image/generate-batch:decompose',
+    promptId: IMAGE_PROMPT_BATCH.id,
+    promptVersion: IMAGE_PROMPT_BATCH.version,
+    system: IMAGE_PROMPT_BATCH.buildSystem(input.scene),
+    user: IMAGE_PROMPT_BATCH.buildUser({
+      prompt: input.prompt,
+      scene: input.scene,
+      aspectRatio: input.aspectRatio || input.aspect_ratio,
     }),
+    model: IMAGE_PROMPT_BATCH.model,
+    temperature: IMAGE_PROMPT_BATCH.temperature,
+    maxTokens: IMAGE_PROMPT_BATCH.maxTokens,
   })
 
-  const json = (await res.json().catch(() => ({}))) as any
-  const apiCode = json?.base_resp?.status_code
-  if (typeof apiCode === 'number' && apiCode !== 0) {
-    throw new MiniMaxError(apiCode, json?.base_resp?.status_msg || 'Chat decompose failed')
-  }
-  if (!res.ok) {
-    throw new MiniMaxError(res.status, json?.error?.message || json?.base_resp?.status_msg || 'Chat decompose failed')
-  }
-
-  const text = String(json?.choices?.[0]?.message?.content || '').trim()
-  const parsed = parseBatchJson(text)
+  const parsed = parseBatchJson(call.content)
   if (parsed) return parsed
 
-  // Fallback: return original as single direction
+  // 兜底：模型没按 JSON 输出时，把原需求当单一方向，至少能出图
   return {
     prompts: [{ style: '默认', prompt: input.prompt, colorMood: 'neutral' }],
     notes: '使用原始需求生成（拆解服务暂不可用）',
@@ -379,24 +415,7 @@ export async function generateCover(payload: Record<string, unknown>) {
 
 // ============ 工具函数 ============
 
-function sceneSystemHint(scene?: string): string {
-  switch (scene) {
-    case 'logo':
-      return 'Scene focus: brand LOGO — flat/minimal vector mark, centered, clean background, no mockup clutter, high contrast, scalable icon feel.'
-    case 'ui':
-      return 'Scene focus: APP/WEB UI mockup — clean interface, readable hierarchy, modern product design, device frame optional, no tiny illegible text soup.'
-    case 'design':
-      return 'Scene focus: design board / poster / brand visual — strong layout, typography as graphic shape, editorial composition.'
-    case 'portrait':
-      return 'Scene focus: character portrait — face clarity, lighting, skin detail, cinematic but natural.'
-    case 'product':
-      return 'Scene focus: product shot — studio lighting, material detail, commercial photography.'
-    case 'album':
-      return 'Scene focus: music album cover — square art, atmospheric, no unreadable title text unless abstract lettering.'
-    default:
-      return 'Scene focus: general high-quality illustration/photo as appropriate.'
-  }
-}
+// sceneSystemHint 已移到 ../prompts/image-prompts.ts（prompt 需要版本化）
 
 function parseOptimizeJson(text: string): { optimized: string; notes: string } | null {
   const match = text.match(/\{[\s\S]*\}/)

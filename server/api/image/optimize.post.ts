@@ -22,7 +22,7 @@ export default defineEventHandler(async (event) => {
       prompt,
       scene: body?.scene || 'general',
       aspectRatio: body?.aspect_ratio || body?.aspectRatio || '1:1',
-    })
+    }, { event, userId: auth.uid })
     return result
   } catch (err: any) {
     // 失败流水 + 多用户失败告警判定

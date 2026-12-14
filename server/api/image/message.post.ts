@@ -9,8 +9,9 @@
  *   - 长度控制在 140 字符内，贺卡上放得下
  */
 import { defineEventHandler, readBody, createError } from 'h3'
-import { getDecryptedApiKey, getMiniMaxBaseUrl } from '../../utils/secureConfig'
-import { MiniMaxError } from '../../utils/minimax'
+import { getDecryptedApiKey } from '../../utils/secureConfig'
+import { chatCompletion } from '../../utils/minimax'
+import { CARD_MESSAGE_PROMPT, sanitizeCardMessage } from '../../prompts'
 import { getScenario } from '../../../utils/imageScenarios'
 import { consumeDailyQuota, refundDailyQuota } from '../../utils/daily-usage'
 import { recordGenerationFailure } from '../../utils/failure-monitor'
@@ -36,50 +37,30 @@ export default defineEventHandler(async (event) => {
   if (!apiKey) {
     throw createError({ statusCode: 503, statusMessage: 'Message service is not configured' })
   }
-  const baseUrl = await getMiniMaxBaseUrl()
-
-  const system = [
-    'You write short messages for greeting cards.',
-    'Rules:',
-    '- Write in English only.',
-    '- One or two sentences, warm and personal, like a family member would say.',
-    '- Use the person\'s name naturally if it fits. NEVER misspell or change the name.',
-    '- No emoji, no markdown, no quotation marks, no signature.',
-    '- Maximum 140 characters.',
-    '- Output ONLY the message text.',
-  ].join('\n')
-
-  const userParts = [`Occasion: ${scenario.label} (${scenario.desc}).`]
-  if (name) userParts.push(`Their name (use exactly): ${name}`)
-  if (extra) userParts.push(`A detail about them: ${extra}`)
-  userParts.push('Write the message.')
 
   let message = ''
   try {
-    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: 'MiniMax-M3',
-        temperature: 0.8,
-        max_tokens: 120,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: userParts.join('\n') },
-        ],
+    // 统一封装：内部负责鉴权头、错误码归一、token/延迟落 llm_calls
+    const call = await chatCompletion({
+      event,
+      userId: auth.uid,
+      endpoint: 'image/message',
+      promptId: CARD_MESSAGE_PROMPT.id,
+      promptVersion: CARD_MESSAGE_PROMPT.version,
+      system: CARD_MESSAGE_PROMPT.buildSystem(),
+      user: CARD_MESSAGE_PROMPT.buildUser({
+        occasionLabel: scenario.label,
+        occasionDesc: scenario.desc,
+        name,
+        extra,
+        // examples: 留空。RAG 的 few-shot 入口已经留好，但真实用户留言实测只有 8 条，
+        // 现在打开检索没有意义（见 docs/rag-llm-practice-plan.md）。
       }),
+      model: CARD_MESSAGE_PROMPT.model,
+      temperature: CARD_MESSAGE_PROMPT.temperature,
+      maxTokens: CARD_MESSAGE_PROMPT.maxTokens,
     })
-    const json = (await res.json().catch(() => ({}))) as any
-    const code = json?.base_resp?.status_code
-    if (typeof code === 'number' && code !== 0) {
-      // 用 MiniMaxError 带上准确的错误码 —— 告警要靠它区分
-      // 「用户 prompt 违规」和「上游挂了 / 额度耗尽」
-      throw new MiniMaxError(code, json?.base_resp?.status_msg || 'Message service error')
-    }
-    message = String(json?.choices?.[0]?.message?.content || '').trim()
+    message = call.content
   } catch (e) {
     console.error('[image/message] MiniMax 调用失败', e)
     // 失败流水 + 多用户失败告警判定
@@ -95,13 +76,8 @@ export default defineEventHandler(async (event) => {
     await refundDailyQuota(event, auth.uid, 'text')
   }
 
-  // 清理模型可能带上的引号/markdown/多余空白
-  message = message
-    .replace(/^```[\s\S]*?\n|```$/g, '')
-    .replace(/^["'“”\s]+|["'“”\s]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 200)
+  // 清理模型可能带上的引号/markdown/多余空白（兜底文案过一次也无害）
+  message = sanitizeCardMessage(message)
 
   return { message, scenario: scenario.id }
 })

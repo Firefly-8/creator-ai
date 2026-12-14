@@ -87,6 +87,30 @@ export const apiKeys = sqliteTable('api_keys', {
   userIdx: index('api_keys_user_idx').on(table.userId),
 }))
 
+// ============ LLM 调用观测表（migration 0009） ============
+// 为什么独立于 generations：generations 只记"完成了什么"，没有 token / 延迟 /
+// prompt 版本；而文本类调用（祝词、prompt 优化、批量拆解）根本不产出一张图。
+export const llmCalls = sqliteTable('llm_calls', {
+  id: text('id').primaryKey(),
+  userId: text('user_id').notNull().default('anonymous'),
+  endpoint: text('endpoint').notNull(),
+  promptId: text('prompt_id'),
+  promptVersion: text('prompt_version'),
+  model: text('model').notNull(),
+  inputTokens: integer('input_tokens'),
+  outputTokens: integer('output_tokens'),
+  latencyMs: integer('latency_ms').notNull().default(0),
+  ok: integer('ok').notNull().default(1),
+  errorCode: integer('error_code'),
+  cached: integer('cached').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  createdTs: integer('created_ts').notNull(),
+}, (table) => ({
+  tsIdx: index('llm_calls_ts_idx').on(table.createdTs),
+  endpointIdx: index('llm_calls_endpoint_ts_idx').on(table.endpoint, table.createdTs),
+  promptIdx: index('llm_calls_prompt_idx').on(table.promptId, table.promptVersion, table.createdTs),
+}))
+
 // ============ 导出类型 ============
 export type User = typeof users.$inferSelect
 export type NewUser = typeof users.$inferInsert

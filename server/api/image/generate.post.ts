@@ -89,7 +89,7 @@ export default defineEventHandler(async (event) => {
           prompt,
           scene,
           aspectRatio,
-        })
+        }, { event, userId: auth.uid })
         finalPrompt = optimized.optimized
         optimizeNotes = optimized.notes
       } else if (usePromptOptimizer && mode !== 'i2i') {

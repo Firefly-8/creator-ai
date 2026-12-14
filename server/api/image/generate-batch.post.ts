@@ -53,7 +53,7 @@ export default defineEventHandler(async (event) => {
       prompt: requirement,
       scene,
       aspectRatio,
-    })
+    }, { event, userId: auth.uid })
   } catch (err: any) {
     // 需求拆解失败也是上游失败 —— 一样要进失败流水
     await recordGenerationFailure(event, {
