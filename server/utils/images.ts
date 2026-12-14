@@ -185,6 +185,8 @@ export async function publicImage(img: ImageRow) {
     expired: isExpiredDraft(img),
     format: meta.format || null,
     finalizedAt: meta.finalizedAt || null,
+    /** 成品是否带水印（true/false）；没成品图时为 null */
+    watermarked: meta.watermarked ?? null,
     /** 卡面数据（名字/留言/版式/文字位置），老记录无此字段 */
     card,
     errorMessage: img.error_message,

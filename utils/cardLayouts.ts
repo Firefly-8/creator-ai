@@ -38,6 +38,8 @@ export interface CardLayout {
     name: CardLayoutText
     message: CardLayoutText
     signature?: CardLayoutText
+    /** 邀请函的「日期地点」层（card 格式不会用到） */
+    title?: CardLayoutText
   }
 }
 
@@ -56,6 +58,7 @@ export const CARD_LAYOUTS: CardLayout[] = [
       name: { x: 0.5, y: 0.79, size: 0.075, color: CORAL, align: 'center', font: 'display' },
       message: { x: 0.5, y: 0.868, size: 0.028, color: INK, align: 'center', font: 'body' },
       signature: { x: 0.5, y: 0.945, size: 0.047, color: INK, align: 'center', font: 'script' },
+      title: { x: 0.5, y: 0.6, size: 0.032, color: INK, align: 'center', font: 'body' },
     },
   },
   {
@@ -66,6 +69,7 @@ export const CARD_LAYOUTS: CardLayout[] = [
     texts: {
       name: { x: 0.14, y: 0.74, size: 0.062, color: INK, align: 'left', font: 'display' },
       message: { x: 0.14, y: 0.83, size: 0.026, color: FOREST, align: 'left', font: 'body' },
+      title: { x: 0.14, y: 0.64, size: 0.028, color: FOREST, align: 'left', font: 'body' },
     },
   },
   {
@@ -77,6 +81,7 @@ export const CARD_LAYOUTS: CardLayout[] = [
       name: { x: 0.5, y: 0.775, size: 0.07, color: INK, align: 'center', font: 'script' },
       message: { x: 0.5, y: 0.862, size: 0.032, color: INK, align: 'center', font: 'script' },
       signature: { x: 0.78, y: 0.945, size: 0.042, color: FOREST, align: 'right', font: 'script' },
+      title: { x: 0.5, y: 0.6, size: 0.032, color: INK, align: 'center', font: 'script' },
     },
   },
   {
@@ -87,6 +92,7 @@ export const CARD_LAYOUTS: CardLayout[] = [
     texts: {
       name: { x: 0.5, y: 0.8, size: 0.05, color: INK, align: 'center', font: 'display' },
       message: { x: 0.5, y: 0.868, size: 0.034, color: INK, align: 'center', font: 'body' },
+      title: { x: 0.5, y: 0.6, size: 0.03, color: INK, align: 'center', font: 'body' },
     },
   },
 ]

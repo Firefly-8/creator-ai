@@ -10,7 +10,7 @@
  *   图上字下。底部奶油色渐变蒙版，文字自底向上堆叠。
  *   不使用「上方标题」版式 —— 有人物的底图会把主体画满上方，标题会压脸。
  */
-import { ref, shallowRef, computed, onMounted, watch } from 'vue'
+import { ref, shallowRef, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { CARD_SPECS, getCardSpec, defaultSpecFor, type CardSpec } from '~/utils/cardSpecs'
 // 字体在 R2 上（不在应用包里），见 utils/assets.ts
 import { ASSET_BASE, FONT_FILES as FONT_FILE_NAMES } from '~/utils/assets'
@@ -156,20 +156,127 @@ export function useCardCanvas(initial?: Partial<CardDraft>) {
       ctx.fillRect(0, bandTop, W, H - bandTop)
     }
 
-    // 文字层
+    // 文字层（预览与导出共用同一套排版 → 所见即所得）
     for (const t of draft.value.texts) {
       if (!t.text.trim()) continue
-      const px = Math.max(10, t.size * W)
+      const box = layoutText(ctx, t, W)
+      if (!box.lines.length) continue
       ctx.save()
-      ctx.font = `${px}px ${fontStack(t.font)}`
+      ctx.font = `${box.px}px ${fontStack(t.font)}`
       ctx.fillStyle = t.color
       ctx.textAlign = t.align
       ctx.textBaseline = 'middle'
       ctx.translate(t.x * W, t.y * H)
       if (t.rotate) ctx.rotate((t.rotate * Math.PI) / 180)
-      ctx.fillText(t.text, 0, 0)
+      // 多行：以锚点为中心上下对称铺开（单行时 total=0 → 行为与旧版一致）
+      const total = (box.lines.length - 1) * box.lineHeight
+      box.lines.forEach((line, i) => {
+        ctx.fillText(line, 0, -total / 2 + i * box.lineHeight)
+      })
       ctx.restore()
     }
+  }
+
+  /* ---------------- 文字排版（换行 + 自动缩字 + 截断）---------------- */
+  /**
+   * ⚠️ 2026-12-08：以前这里是单行 `fillText` —— 长留言直接冲出卡片被裁掉
+   *   （实测 137 字符 = 987px，画布只有 560px），而长辈最爱写长话。
+   *   现在按可用宽度换行；行数太多就自动缩字号；还是放不下就截断加省略号
+   *   （宁可少几个字，也不让字跑到卡片外面）。
+   */
+  const MAX_LINES = 5
+  const SHRINK_STEPS = [1, 0.92, 0.85, 0.78, 0.7, 0.62]
+
+  /** 一条文字在给定画布宽度下的排版结果 */
+  interface TextLayout {
+    lines: string[]
+    /** 实际字号（画布像素） */
+    px: number
+    lineHeight: number
+    /** 文字块宽高（画布像素），给命中层用 */
+    width: number
+    height: number
+  }
+
+  /** 锚点两侧可用的宽度（按对齐方式算，保证左/中/右都不会越界） */
+  function availableWidth(t: CardTextItem, W: number): number {
+    const margin = 0.04
+    if (t.align === 'left') return Math.max(40, (1 - t.x - margin) * W)
+    if (t.align === 'right') return Math.max(40, (t.x - margin) * W)
+    return Math.max(40, 2 * Math.min(t.x, 1 - t.x) * W * (1 - margin))
+  }
+
+  /** 按词换行；单个超长词（没空格的中文/网址）再按字符硬断 */
+  function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+    const out: string[] = []
+    for (const para of String(text).split(/\r?\n/)) {
+      const words = para.split(/\s+/).filter(Boolean)
+      if (!words.length) { out.push(''); continue }
+      let line = ''
+      for (const w of words) {
+        const trial = line ? `${line} ${w}` : w
+        if (line && ctx.measureText(trial).width > maxWidth) {
+          out.push(line)
+          line = w
+        } else {
+          line = trial
+        }
+      }
+      out.push(line)
+    }
+    // 硬断：仍然超宽的行按字符拆
+    const hard: string[] = []
+    for (const line of out) {
+      if (ctx.measureText(line).width <= maxWidth) { hard.push(line); continue }
+      let chunk = ''
+      for (const ch of line) {
+        if (chunk && ctx.measureText(chunk + ch).width > maxWidth) {
+          hard.push(chunk)
+          chunk = ch
+        } else {
+          chunk += ch
+        }
+      }
+      if (chunk) hard.push(chunk)
+    }
+    return hard.length ? hard : ['']
+  }
+
+  function layoutText(ctx: CanvasRenderingContext2D, t: CardTextItem, W: number): TextLayout {
+    const basePx = Math.max(10, t.size * W)
+    const avail = availableWidth(t, W)
+    let best: TextLayout = { lines: [], px: basePx, lineHeight: basePx * 1.28, width: 0, height: 0 }
+    for (const k of SHRINK_STEPS) {
+      const px = Math.max(10, basePx * k)
+      ctx.font = `${px}px ${fontStack(t.font)}`
+      const lines = wrapLines(ctx, t.text, avail)
+      const lineHeight = px * 1.28
+      const width = lines.reduce((m, l) => Math.max(m, ctx.measureText(l).width), 0)
+      best = { lines, px, lineHeight, width, height: lineHeight * lines.length }
+      if (lines.length <= MAX_LINES) break
+    }
+    if (best.lines.length > MAX_LINES) {
+      ctx.font = `${best.px}px ${fontStack(t.font)}`
+      const kept = best.lines.slice(0, MAX_LINES)
+      let last = kept[MAX_LINES - 1]
+      while (last.length > 1 && ctx.measureText(last + '…').width > avail) last = last.slice(0, -1)
+      kept[MAX_LINES - 1] = last + '…'
+      best = { ...best, lines: kept, height: best.lineHeight * kept.length }
+    }
+    return best
+  }
+
+  /** 量一条文字在预览宽度下的包围盒（CSS 像素）—— 给拖拽命中层用，和 paint 同一套排版 */
+  let measureCtx: CanvasRenderingContext2D | null = null
+  function measureTextBox(t: CardTextItem, cssWidth: number): { w: number; h: number } {
+    if (!import.meta.client || !t.text.trim()) return { w: 0, h: 0 }
+    if (!measureCtx) {
+      const c = document.createElement('canvas')
+      measureCtx = c.getContext('2d')
+    }
+    if (!measureCtx) return { w: 0, h: 0 }
+    const box = layoutText(measureCtx, t, cssWidth)
+    return { w: box.width, h: box.height }
   }
 
   function fontStack(kind: CardTextItem['font']): string {
@@ -207,7 +314,10 @@ export function useCardCanvas(initial?: Partial<CardDraft>) {
     canvas.width = Math.round(w * dpr)
     canvas.height = Math.round(h * dpr)
     canvas.style.width = `${w}px`
-    canvas.style.height = `${h}px`
+    // ⚠️ 2026-12-08：这里以前写死 style.height=784px（内联样式压过 CSS 的 height:auto）
+    //    → 手机上宽度被 max-width 压到 326px，高度却还是 784px，整张卡被纵向拉长。
+    //    现在高度交给 CSS height:auto，由 canvas 固有宽高比决定。
+    canvas.style.height = ''
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -311,6 +421,12 @@ export function useCardCanvas(initial?: Partial<CardDraft>) {
 
   /* ---------------- 拖动 ---------------- */
   const dragging = ref<{ id: string; dx: number; dy: number } | null>(null)
+  /** 点中（没拖动）的文字 id 和计数 —— 页面层据此把焦点送到输入框 */
+  const lastTapId = ref('')
+  const tapSeq = ref(0)
+
+  let dragStart = { x: 0, y: 0 }
+  let dragMoved = false
 
   function startDrag(e: PointerEvent, id: string) {
     const canvas = previewCanvas.value
@@ -321,7 +437,19 @@ export function useCardCanvas(initial?: Partial<CardDraft>) {
     const px = (e.clientX - rect.left) / rect.width
     const py = (e.clientY - rect.top) / rect.height
     dragging.value = { id, dx: item.x - px, dy: item.y - py }
-    ;(e.target as Element).setPointerCapture?.(e.pointerId)
+    dragStart = { x: e.clientX, y: e.clientY }
+    dragMoved = false
+    // ⚠️ 2026-12-08 修：**不做 pointer capture**。
+    //   以前捕获设在 e.target（热区按钮）上 → 事件全被重定向到按钮，
+    //   监听 move/up 的 canvas 一个都收不到（拖不动、松手不清、文字粘手）；
+    //   而且 click 也被吞掉（点文字不能编辑）。
+    //   现在改成 window 级监听：拖到画布外面也跟手，松手一定结束，
+    //   按钮自己的 click 也能正常触发（点一下 = 去编辑）。
+    if (import.meta.client) {
+      window.addEventListener('pointermove', moveDrag)
+      window.addEventListener('pointerup', endDrag)
+      window.addEventListener('pointercancel', endDrag)
+    }
   }
 
   function moveDrag(e: PointerEvent) {
@@ -331,12 +459,22 @@ export function useCardCanvas(initial?: Partial<CardDraft>) {
     const rect = canvas.getBoundingClientRect()
     const item = draft.value.texts.find(t => t.id === dragging.value!.id)
     if (!item) return
+    if (Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > 4) dragMoved = true
     item.x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width + dragging.value.dx))
     item.y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height + dragging.value.dy))
   }
 
   function endDrag() {
+    if (import.meta.client) {
+      window.removeEventListener('pointermove', moveDrag)
+      window.removeEventListener('pointerup', endDrag)
+      window.removeEventListener('pointercancel', endDrag)
+    }
+    const tapped = !dragMoved
+    const tappedId = dragging.value?.id || ''
     dragging.value = null
+    // 没移动 → 当成「点了一下」，让页面层把焦点送到对应输入框（Tap it to edit）
+    if (tapped && tappedId) { lastTapId.value = tappedId; tapSeq.value++ }
   }
 
   /* ---------------- 生命周期 ---------------- */
@@ -344,6 +482,13 @@ export function useCardCanvas(initial?: Partial<CardDraft>) {
     await loadFonts()
     if (draft.value.imageUrl) await loadImage(draft.value.imageUrl)
     renderPreview()
+  })
+
+  onBeforeUnmount(() => {
+    if (!import.meta.client) return
+    window.removeEventListener('pointermove', moveDrag)
+    window.removeEventListener('pointerup', endDrag)
+    window.removeEventListener('pointercancel', endDrag)
   })
 
   watch(() => draft.value.imageUrl, async (u) => {
@@ -378,6 +523,13 @@ export function useCardCanvas(initial?: Partial<CardDraft>) {
     startDrag,
     moveDrag,
     endDrag,
+    /** 当前正在拖的文字（null = 没在拖）—— 页面层用它判断"拖完了"好存 Undo 快照 */
+    dragging,
+    /** 点了一下（没拖动）的文字 id / 计数 —— 用来聚焦对应输入框 */
+    lastTapId,
+    tapSeq,
+    /** 量一条文字的包围盒（CSS 像素），命中层用 */
+    measureTextBox,
     specs: CARD_SPECS,
   }
 }

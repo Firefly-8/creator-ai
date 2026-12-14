@@ -11,9 +11,10 @@
  *   - body 大小由 Nitro 默认限制约束；base64 图解码后写 R2
  */
 import { defineEventHandler, getRouterParam, readBody, createError } from 'h3'
-import { getImage, finalizeImage } from '../../../utils/images'
+import { getImage, finalizeImage, publicImage } from '../../../utils/images'
 import { writeFile } from '../../../utils/storage'
 import { finalFileName } from '../../../utils/card-final'
+import { peekDailyQuota } from '../../../utils/daily-usage'
 
 interface FinalizeBody {
   /** data URL（data:image/png;base64,...）或裸 base64 */
@@ -47,6 +48,20 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: 'Invalid image data' })
   }
 
+  // ── 服务端校验（2026-12-08）────────────────────────────
+  // 以前这里**完全信任客户端**：它说「没水印」就存没水印、要多大就多大。
+  // 免费用户只要 POST 一张干净的 2K 图，就能拿到付费档的成品（付费点被绕开）。
+  // 现在：必须是 PNG，并且免费档限 1024px 宽（带水印那一档）。
+  const size = pngSize(bytes)
+  if (!size) {
+    throw createError({ statusCode: 400, statusMessage: 'Finished card must be a PNG image' })
+  }
+  const quota = await peekDailyQuota(event, auth.uid)
+  const paid = !!quota.paid || !!quota.image?.unlimited
+  if (!paid && size.w > 1024) {
+    throw createError({ statusCode: 400, statusMessage: 'Free finished cards are limited to 1024px wide' })
+  }
+
   // 文件名完全由服务端生成，避免客户端塞任意路径
   const finalPath = finalFileName(id)
   await writeFile('image', finalPath, bytes, 'image/png', event)
@@ -54,14 +69,35 @@ export default defineEventHandler(async (event) => {
   const format = body?.format === 'invite' || body?.format === 'card' ? body.format : undefined
   const updated = await finalizeImage(id, finalPath, {
     format,
-    watermarked: !!body?.watermarked,
+    // 水印状态由服务端权益决定，**不信客户端自报**
+    watermarked: !paid,
   })
 
+  // ⚠️ 返回**签名 URL**：裸路径 /api/images/:id/final-file 匿名打不开，
+  //    前端拿到裸路径也用不了（以前这里返回的就是裸路径）。
+  const pub = updated ? await publicImage(updated) : null
   return {
     ok: true,
     id,
-    finalUrl: `/api/images/${id}/final-file`,
+    finalUrl: pub?.finalUrl || null,
     assetType: 'work',
+    watermarked: !paid,
     finalizedAt: updated?.updated_at || null,
   }
 })
+
+/**
+ * 读 PNG 尺寸（只认 PNG：客户端导出就是 PNG，顺便挡掉任意二进制塞进来）。
+ * 布局：8 字节签名 + IHDR（宽高在 16..24 大端 uint32）。
+ */
+function pngSize(bytes: Uint8Array): { w: number; h: number } | null {
+  const SIG = [137, 80, 78, 71, 13, 10, 26, 10]
+  if (bytes.length < 24) return null
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== SIG[i]) return null
+  }
+  const w = ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0
+  const h = ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0
+  if (!w || !h) return null
+  return { w, h }
+}

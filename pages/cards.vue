@@ -105,7 +105,7 @@
 
             <!-- 名字（唯一必填） -->
             <div class="ck-field">
-              <label class="ck-field__label" for="ck-name">Who is it for? <span class="ck-field__req">*</span></label>
+              <label class="ck-field__label" for="ck-name">Who is it for? <span v-if="scenario?.askName !== false" class="ck-field__req">*</span></label>
               <input
                 id="ck-name"
                 class="ck-input"
@@ -139,10 +139,16 @@
                 </button>
                 <button type="button" class="ck-minichip" @click="openSub('photo')">
                   <span>Photo</span>
-                  <b>{{ photoAdded ? 'Added' : 'None' }}</b>
+                  <b>{{ photoChipLabel }}</b>
                   <span class="i-ph-caret-right" />
                 </button>
               </div>
+              <!-- ⚠️ 草稿里只存了缩略图：原图没了，生成会静默走纯文生图。
+                   以前 chip 还显示 "Added" → 用户以为照片用上了，白烧一次终身额度。 -->
+              <p v-if="photoStale" class="ck-hint ck-hint--warn">
+                <span class="i-ph-warning-circle" />
+                Your photo was not saved between visits. Add it again to use it — otherwise we will make the card without it.
+              </p>
             </div>
 
             <!-- 次要信息默认收起 -->
@@ -312,7 +318,7 @@
           <p class="ck-formmodal__quota">
             <template v-if="usageUnlimited">Unlimited generations on your plan.</template>
             <template v-else-if="usageMode === 'credit' && usageLoaded">
-              You have {{ quotaRemaining }} card{{ quotaRemaining === 1 ? '' : 's' }} left on your plan.
+              You have {{ quotaRemaining }} credit{{ quotaRemaining === 1 ? '' : 's' }} left on your plan.
             </template>
             <template v-else-if="usageLoaded">
               {{ quotaRemaining }} free generation{{ quotaRemaining === 1 ? '' : 's' }} left in total.
@@ -362,7 +368,7 @@
                 </button>
               </div>
               <div class="ck-regen">
-                <button class="ck-btn ck-btn--ghost ck-btn--sm" :disabled="generating" @click="generate">
+                <button class="ck-btn ck-btn--ghost ck-btn--sm" :disabled="generating" @click="handleTryAgain">
                   <span class="i-ph-arrow-clockwise" />
                   Try again
                   <span v-if="usageLoaded && !outOfQuota && !usageUnlimited" class="ck-nav__cost">
@@ -376,8 +382,12 @@
               </div>
             </div>
             <p class="ck-sec__sub ck-sec__sub--tight">
-              Canvas edits are free. Each try uses 1 of your free goes.
+              Canvas edits are free.
+              <template v-if="usageLoaded && usageMode === 'credit'">Each try uses 1 credit.</template>
+              <template v-else-if="usageLoaded">Each try uses 1 of your free goes.</template>
             </p>
+            <!-- ⚠️ Try again 失败后停在编辑相，错误必须显示在这里（以前只显示在参数相） -->
+            <p v-if="genError" class="ck-error">{{ genError }}</p>
 
             <div v-if="pickedUrl" class="ck-editor ck-editor--workspace">
               <!-- 文案建议收进折叠，默认不占首屏；Composer 内仍可直接改字 -->
@@ -419,7 +429,8 @@
                 data-act="composer"
                 @remove-watermark="openPaywall"
                 @finalized="onFinalized"
-                @update:card="onCardUpdate"
+                @card-ready="onCardReady"
+            @update:card="onCardUpdate"
               />
               <p v-if="finishToast" class="ck-finish-toast">
                 <span class="i-ph-check-circle" /> Saved to your creations — share link shows the finished card. Download is separate below.
@@ -549,6 +560,22 @@ function handleMake() {
     openPaywall()
     return
   }
+  // ⚠️ 2026-12-08：名字标了必填星号却从不校验 → 空名字照样出图，卡上没有名字。
+  //   墙画/老照片这类场景 askName=false，本来就不问名字。
+  if (scenario.value?.askName !== false && !name.value.trim()) {
+    genError.value = 'Please add their name — it goes on the card.'
+    nextTick(() => (document.querySelector('#ck-name') as HTMLInputElement | null)?.focus())
+    return
+  }
+  void generate()
+}
+
+/** 编辑相的 Try again：额度用完同样去付费墙（以前直接发请求吃 429） */
+function handleTryAgain() {
+  if (outOfQuota.value && !usageUnlimited.value) {
+    openPaywall()
+    return
+  }
   void generate()
 }
 
@@ -601,6 +628,7 @@ const picked = ref('')
  * 用 block:'nearest'：候选图还留在视野里，不会跳太远。
  */
 function pickCandidate(id: string) {
+  resetCardSave()
   picked.value = id
   nextTick(() => {
     document.querySelector('.ck-editor')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
@@ -625,6 +653,12 @@ const prefilledTexts = computed(() => {
   if (chosenMessage.value.trim()) {
     out.push({ id: 'message', kind: 'message', text: chosenMessage.value.trim(), x: 0.5, y: 0.868, size: 0.028, color: '#3a2f28', align: 'center', font: 'body', rotate: 0 })
   }
+  // ⚠️ 2026-12-08：邀请函承诺「日期地点印在正面」，但 extra 以前只进 AI prompt
+  //   （而 prompt 里又写了 no text）→ 卡面上根本没有日期地点。
+  //   现在把它作为一条 title 文字层放进成品，用户能在编辑器里改。
+  if (cardFormat.value === 'invite' && extra.value.trim()) {
+    out.push({ id: 'title', kind: 'title', text: extra.value.trim(), x: 0.5, y: 0.62, size: 0.03, color: '#3a2f28', align: 'center', font: 'body', rotate: 0 })
+  }
   return out
 })
 
@@ -638,20 +672,70 @@ const metaSaveStatus = ref<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idl
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let saveSeq = 0
 
+/** 上一次上报的成品状态（用来识别"其实没改动"的重复上报） */
+let lastCardKey = ''
+/** 这次要存到哪张卡（防抖触发时 picked 可能已经切到别的候选） */
+let saveTargetId = ''
+
+/** 换卡/重新生成时调用：清掉待存的定时器，别把上一张卡的排版写到新卡上 */
+function resetCardSave() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null }
+  lastCardKey = ''
+  saveTargetId = ''
+  metaSaveStatus.value = 'idle'
+}
+
+/**
+ * 卡面文字是唯一真相：用户在卡上改了名字/留言/日期地点，表单跟着变。
+ * （反过来表单 → 卡面由 composer 的 initialTexts watch 负责）
+ */
+function syncFormFromTexts(texts: any[]) {
+  if (!Array.isArray(texts)) return
+  const byKind = (k: string) => String(texts.find(t => t?.kind === k)?.text || '')
+  const n = byKind('name')
+  if (n !== name.value) name.value = n
+  const m = byKind('message')
+  if (m !== chosenMessage.value) chosenMessage.value = m
+  if (cardFormat.value === 'invite') {
+    const ttl = byKind('title')
+    if (ttl !== extra.value) extra.value = ttl
+  }
+}
+
+/** 初始状态 / 换卡后的基线：只记下来，不触发保存 */
+function onCardReady(v: { layout: string; texts: any[] }) {
+  finalCard.value = v
+  syncFormFromTexts(v.texts)
+  lastCardKey = JSON.stringify(v)
+  saveTargetId = picked.value || ''
+  metaSaveStatus.value = 'idle'
+}
+
 function onCardUpdate(v: { layout: string; texts: any[] }) {
   finalCard.value = v
+  syncFormFromTexts(v.texts)
   if (!picked.value) {
     metaSaveStatus.value = 'idle'
+    lastCardKey = JSON.stringify(v)
     return
   }
+  const key = JSON.stringify(v)
+  // ⚠️ 2026-12-08：composer 的 watch 是 immediate —— 一打开编辑器就会上报初始状态。
+  //   以前这被当成"用户改了东西"→ 2.5s 后自动 PUT；未登录用户什么都没干，
+  //   就看到「Could not save layout」。内容没变就不算改动。
+  if (key === lastCardKey) return
+  lastCardKey = key
+  saveTargetId = picked.value
   metaSaveStatus.value = 'dirty'
   if (saveTimer) clearTimeout(saveTimer)
   saveTimer = setTimeout(() => { void saveCardNow() }, 2500)
 }
 
 async function saveCardNow() {
-  const id = picked.value
+  const id = saveTargetId
   if (!id || !finalCard.value) return
+  // 期间用户切了候选图 → 这次保存已经过期，别把 A 卡的排版写到 B 卡
+  if (id !== picked.value) { metaSaveStatus.value = 'idle'; return }
   const seq = ++saveSeq
   metaSaveStatus.value = 'saving'
   try {
@@ -680,6 +764,9 @@ const draftStore = useCardDraft()
 watch(
   [scenario, style, name, extra, chosenMessage, cardFormat],
   () => {
+    // 只在"填表"阶段存草稿：编辑已生成的卡时不写，
+    // 否则刚 clear() 的草稿会被卡面上的文字同步立刻写回去。
+    if (workspacePhase.value === 'editor') return
     draftStore.state.value = {
       ...draftStore.state.value,
       format: cardFormat.value,
@@ -702,8 +789,14 @@ function restoreDraft() {
   const ok = draftStore.restore()
   if (!ok) return
   const st = draftStore.state.value
-  if (st.format) cardFormat.value = parseCardFormat(st.format)
-  if (st.scenario) {
+  // ⚠️ 2026-12-08：URL 入口参数优先于本地草稿。
+  //   以前草稿无条件覆盖 format/scenario —— 从首页点「Invitation」进来，
+  //   只要本地有一天前的旧草稿，就变成 card + 旧场合，而格式在弹窗里又不能切，
+  //   邀请函入口对老用户等于废掉。
+  const urlFormat = String(route.query.format || '')
+  const urlScenario = String(route.query.scenario || '')
+  if (st.format && !urlFormat) cardFormat.value = parseCardFormat(st.format)
+  if (st.scenario && !urlScenario) {
     const sc = IMAGE_SCENARIOS.find(x => x.id === st.scenario)
     if (sc) {
       group.value = sc.group
@@ -721,7 +814,11 @@ function restoreDraft() {
     photoPreview.value = st.thumb
     photoFile.value = null
     uploadId.value = ''
+    // ⚠️ 必须让用户看见"照片没存下来"，否则 chip 显示 Added → 静默白烧额度
+    photoStale.value = true
   }
+  // 画风必须属于当前场合（有照片时还得是 i2iSafe），否则会发出非法组合
+  normalizeStyle()
 }
 
 // ── 登录弹窗（全站共用那套 AuthModal）──────────────────────
@@ -731,7 +828,7 @@ function restoreDraft() {
 //    整个弹窗像坏掉了一样。
 //    现在直接用 layouts/marketing.vue 里的 <AuthModal>：
 //    自带浅色变量、焦点陷阱、Google 登录、邮箱/密码切换。
-const { openSignup, setNote, setAfterAuth, clearNote, clearAfterAuth } = useAuthModal()
+const { isOpen: authModalOpen, openSignup, setNote, setAfterAuth, clearNote, clearAfterAuth } = useAuthModal()
 
 /**
  * 未登录点了「Make card」→ 弹登录弹窗。
@@ -884,8 +981,22 @@ const currentStyleLabel = computed(
 const isBestMatch = computed(
   () => !availableStyles.value.length || style.value === availableStyles.value[0]?.id,
 )
-/** 照片 chip 显示 Added / None */
+/** 草稿恢复出来的照片：只剩缩略图，原图没了（必须让用户重选） */
+const photoStale = ref(false)
 const photoAdded = computed(() => !!photoPreview.value || !!uploadId.value)
+/** 照片 chip 显示 Added / Re-add / None —— 不再谎报 */
+const photoChipLabel = computed(() => {
+  if (photoFile.value || uploadId.value) return 'Added'
+  if (photoStale.value) return 'Re-add'
+  return 'None'
+})
+
+/** 画风必须属于当前场合（有参考图时还得是 i2iSafe），否则会发出非法组合 */
+function normalizeStyle() {
+  if (!scenario.value) return
+  const list = stylesForScenario(scenario.value, !!uploadId.value || !!photoFile.value)
+  if (!list.find(s => s.id === style.value)) style.value = list[0]?.id || 'watercolor'
+}
 
 /** 选具体画风：设值 + 退回主屏（chip 上立刻显示新值） */
 function pickStyle(id: string) {
@@ -919,6 +1030,7 @@ async function onFile(e: Event) {
   }
   photoFile.value = f
   photoPreview.value = URL.createObjectURL(f)
+  photoStale.value = false
   // 缩略图进本地草稿 —— 刷新后还能看见「你传过照片」的提醒；
   // 原图太大不进 localStorage，真出图仍须重选（服务端 i2i 要原图）。
   try {
@@ -935,6 +1047,7 @@ function clearPhoto() {
   photoFile.value = null
   photoPreview.value = ''
   uploadId.value = ''
+  photoStale.value = false
   draftStore.state.value = { ...draftStore.state.value, thumb: '', at: Date.now() }
   if (scenario.value) {
     const list = stylesForScenario(scenario.value, false)
@@ -943,15 +1056,39 @@ function clearPhoto() {
 }
 
 async function useSample() {
+  photoError.value = ''
   try {
     const res = await api.get<{ url: string }>('/api/image/samples')
-    photoPreview.value = res.url
-    // 样例图直接当底图用，不走 i2i
-    photoFile.value = null
+    // ⚠️ 2026-12-08：以前只把 URL 塞进 photoPreview 就完事 —— 生成走的是
+    //   uploadPhoto(photoFile)，样例图从头到尾没被用上，chip 却显示 Added。
+    //   现在真的把它变成一个 File（转成 JPEG，上传接口只认 jpg/png），走正常的 i2i。
+    const resp = await fetch(res.url)
+    if (!resp.ok) throw new Error('sample fetch failed')
+    const blob = await resp.blob()
+    const jpeg = await toJpegBlob(blob)
+    photoFile.value = new File([jpeg], 'sample.jpg', { type: 'image/jpeg' })
+    photoPreview.value = URL.createObjectURL(jpeg)
     uploadId.value = ''
+    photoStale.value = false
+    normalizeStyle()
   } catch {
     photoError.value = 'Could not load a sample right now. Please add your own photo.'
   }
+}
+
+/** 任意图片 blob → JPEG blob（样例图是 webp，上传接口只收 jpg/png） */
+async function toJpegBlob(blob: Blob): Promise<Blob> {
+  if (blob.type === 'image/jpeg') return blob
+  const bmp = await createImageBitmap(blob)
+  const canvas = document.createElement('canvas')
+  canvas.width = bmp.width
+  canvas.height = bmp.height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('no 2d context')
+  ctx.drawImage(bmp, 0, 0)
+  const out = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9))
+  if (!out) throw new Error('jpeg encode failed')
+  return out
 }
 
 /**
@@ -1008,19 +1145,30 @@ async function generate() {
         id: im.id,
         url: im.imageUrl as string,
       }))
+    // ⚠️ 2026-12-08：服务端 200 但一张图都没给（模型被审核拦掉等）→
+    //   以前会进一个空的编辑界面，额度照扣。现在当失败处理。
+    if (!fresh.length) {
+      throw new Error('We could not make a picture this time. Please try again — your details are still here.')
+    }
     // 上一批挪到 olderBatch —— 别把用户挑好的那张顶掉（远端线逻辑）
     if (fresh.length) {
       olderBatch.value = [currentBatch.value[0], olderBatch.value[0]].filter(Boolean).slice(0, 2)
       currentBatch.value = fresh
     }
+    resetCardSave()
     picked.value = currentBatch.value[0]?.id || ''
     // 出图了 → 同一遮罩切到编辑相（不再 closeForm / 不再滚到页面下方）
     if (!formOpen.value) openForm()
     workspacePhase.value = 'editor'
+    // 卡已经落库（?from= 能重开），本地草稿没用了 —— 不清的话它会一直覆盖下次入口
+    draftStore.clear()
     await focusEditorPreview()
   } catch (e: any) {
-    // 失败回到参数相，输入保留；绝不关工作区
-    if (formOpen.value) workspacePhase.value = 'params'
+    // 失败：有候选图就留在编辑相（用户还能看到自己那张卡），否则回参数相；绝不关工作区
+    if (formOpen.value) {
+      if (candidates.value.length) workspacePhase.value = 'editor'
+      else workspacePhase.value = 'params'
+    }
     // 401 = 需要登录。判断放在服务端返回上，比读本地 auth 状态可靠
     //（useAuth 每次调用返回新 ref，组件里拿到的 user 常常是空的）
     if (isUnauthorized(e)) {
@@ -1141,9 +1289,11 @@ onMounted(async () => {
 })
 
 function onWorkspaceKey(e: KeyboardEvent) {
-  if (e.key === 'Escape' && formOpen.value && workspacePhase.value !== 'generating') {
-    requestCloseWorkspace()
-  }
+  if (e.key !== 'Escape') return
+  if (!formOpen.value || workspacePhase.value === 'generating') return
+  // 登录弹窗开着的时候别把底下工作区一起关了（否则用户以为表单丢了）
+  if (authModalOpen.value) return
+  requestCloseWorkspace()
 }
 
 // 离开页面时：恢复背景滚动 + 把弹窗的说明/回调清掉 —— 别让别的页面误触发这一页的逻辑

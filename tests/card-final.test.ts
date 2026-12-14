@@ -43,6 +43,13 @@ describe('card-final 元数据', () => {
     expect(isExpiredDraft({ meta_json: '{}', created_at: fourDays }, NOW)).toBe(true)
   })
 
+  it('草稿过期看最后修改时间：创建很久但刚编辑过就不过期', () => {
+    const longAgo = new Date(NOW - 10 * 86400_000).toISOString()
+    const justNow = new Date(NOW - 3600_000).toISOString()
+    expect(isExpiredDraft({ meta_json: '{}', created_at: longAgo, updated_at: justNow }, NOW)).toBe(false)
+    expect(isExpiredDraft({ meta_json: '{}', created_at: longAgo, updated_at: longAgo }, NOW)).toBe(true)
+  })
+
   it('作品永远不过期，哪怕创建很久了', () => {
     const longAgo = new Date(NOW - 90 * 86400_000).toISOString()
     expect(isExpiredDraft({ meta_json: '{"assetType":"work"}', created_at: longAgo }, NOW)).toBe(false)

@@ -62,9 +62,14 @@ export function isWork(img: Pick<ImageRow, 'meta_json'>): boolean {
  * 这张草稿是否已过期（仅草稿参与判断）。
  * 作品永远不过期 —— 对齐原型「作品永久保存」。
  */
-export function isExpiredDraft(img: Pick<ImageRow, 'meta_json' | 'created_at'>, now = Date.now()): boolean {
+export function isExpiredDraft(
+  img: Pick<ImageRow, 'meta_json' | 'created_at'> & { updated_at?: string | null },
+  now = Date.now(),
+): boolean {
   if (isWork(img)) return false
-  const t = Date.parse(img.created_at)
+  // ⚠️ 2026-12-08：按 updated_at 算 —— 用户一直在编辑的草稿，
+  //   不该在"创建满 3 天"时突然从「我的作品」消失（编辑不续期太反直觉）。
+  const t = Date.parse(img.updated_at || img.created_at)
   if (Number.isNaN(t)) return false
   return now - t > DRAFT_TTL_DAYS * 24 * 60 * 60 * 1000
 }

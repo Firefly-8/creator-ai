@@ -38,7 +38,7 @@ export default defineEventHandler(async (event) => {
     title: pub.title || 'A card for you',
     scene: pub.scene,
     imageUrl: pub.finalUrl || pub.imageUrl,
-    /** 是不是带水印的成品（给分享页显示提示用） */
-    watermarked: pub.assetType === 'work' ? true : null,
+    /** 是不是带水印的成品（给分享页显示提示用）—— 用落库时的真实值，别硬编码 */
+    watermarked: pub.watermarked ?? null,
   }
 })

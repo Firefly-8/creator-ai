@@ -3,25 +3,28 @@
     <!-- ============ 预览 ============ -->
     <div class="ck-comp__stage">
       <div class="ck-comp__paper">
-        <canvas
-          ref="previewCanvas"
-          class="ck-comp__canvas"
-          @pointermove="moveDrag"
-          @pointerup="endDrag"
-          @pointercancel="endDrag"
-        />
-        <!-- 文字命中层：让用户能直接拖动文字 -->
-        <button
-          v-for="t in draft.texts"
-          :key="t.id"
-          class="ck-comp__hot"
-          :style="hotStyle(t)"
-          :title="`拖动调整位置：${t.text || '(空)'}`"
-          @pointerdown.stop="startDrag($event, t.id)"
-        >
-          <span class="ck-comp__hot-label">{{ labelOf(t.kind) }}</span>
-        </button>
-        <div v-if="loading" class="ck-comp__loading">Loading your picture…</div>
+        <!-- ⚠️ 命中层必须和 canvas 共用一个无 padding 的定位容器：
+             以前直接挂在 .ck-comp__paper（有 0.75rem padding）上，
+             百分比是按含 padding 的盒子算的 → 手柄比文字偏 7px。 -->
+        <div class="ck-comp__canvas-wrap">
+          <!-- 拖拽/松手都走 window 监听（见 useCardCanvas.startDrag）：
+               不用 pointer capture，否则热区按钮的 click 会被吞掉 -->
+          <canvas ref="previewCanvas" class="ck-comp__canvas" />
+          <!-- 文字命中层：让用户能直接拖动文字 / 点一下跳到对应的输入框 -->
+          <button
+            v-for="t in draft.texts"
+            :key="t.id"
+            class="ck-comp__hot"
+            :style="hotStyle(t)"
+            :title="`Drag to move: ${t.text || '(empty)'}`"
+            :aria-label="`${labelOf(t.kind)} — drag to move, click to edit`"
+            @pointerdown.stop="startDrag($event, t.id)"
+            @click="focusField(t.id)"
+          >
+            <span class="ck-comp__hot-label">{{ labelOf(t.kind) }}</span>
+          </button>
+          <div v-if="loading" class="ck-comp__loading">Loading your picture…</div>
+        </div>
       </div>
 
       <p class="ck-comp__tip">
@@ -39,7 +42,7 @@
     </div>
 
     <!-- ============ 编辑面板 ============ -->
-    <div class="ck-comp__panel">
+    <div ref="panelEl" class="ck-comp__panel">
       <!-- 格式提示：版式由入口格式决定（invite 单卡 / card 对开），不在这里切 -->
       <div class="ck-format-hint">
         <span class="ck-format-hint__badge">{{ fmt.badge }}</span>
@@ -120,6 +123,8 @@
             class="ck-input ck-input--area"
             rows="3"
             :value="t.text"
+            :maxlength="maxLenOf(t.kind)"
+            :data-text-id="t.id"
             placeholder="Write your message here…"
             @change="pushHistory()"
             @input="updateText(t.id, { text: ($event.target as HTMLTextAreaElement).value })"
@@ -129,10 +134,16 @@
             class="ck-input"
             type="text"
             :value="t.text"
+            :maxlength="maxLenOf(t.kind)"
+            :data-text-id="t.id"
             :placeholder="placeholderOf(t.kind)"
             @change="pushHistory()"
             @input="updateText(t.id, { text: ($event.target as HTMLInputElement).value })"
           />
+          <!-- 长文会被自动换行/缩字，但超过上限就直接截断 —— 提前告诉用户 -->
+          <p v-if="t.kind === 'message'" class="ck-field__count">
+            {{ t.text.length }} / {{ maxLenOf(t.kind) }}
+          </p>
         </div>
 
         <!-- 签名是可选的：默认只给两个必填字段，想加签名再点 -->
@@ -401,7 +412,7 @@ const {
   draft, spec, loading, exporting, error, previewCanvas, specs,
   addText, updateText, removeText, renderPreview,
   downloadCard, exportCard, watermark,
-  startDrag, moveDrag, endDrag,
+  startDrag, moveDrag, endDrag, dragging, lastTapId, tapSeq, measureTextBox, fontsReady,
 } = useCardCanvas({
   imageUrl: props.imageUrl,
   specId: '5x7',
@@ -466,22 +477,38 @@ const finishError = ref('')
  * Finish 之后若再改字/换版式 → finishDirty，允许再次 Finish 更新成品图
  * （否则「Saved」锁死，分享链接停在旧字上）。
  */
-let skipFinishDirty = true
+/** 上报给页面层的成品状态（版式 + 每条文字的位置） */
+function cardPayload() {
+  return {
+    layout: layoutId.value,
+    // 深拷贝：draft 里的对象是响应式的，直接传出去会被外部改到
+    texts: JSON.parse(JSON.stringify(draft.value.texts)) as CardTextItem[],
+  }
+}
+
+/**
+ * ⚠️ 2026-12-08：初始状态用独立的 **card-ready** 事件上报 —— 它不算用户改动，
+ *   页面层只拿它当基线，不会自动保存。
+ *   以前这个 watch 是 immediate：一打开编辑器就上报 → 2.5s 后自动 PUT，
+ *   未登录用户什么都没干就看到「Could not save layout」。
+ */
+let cardReady = false
+onMounted(() => {
+  nextTick(() => {
+    cardReady = true
+    emit('card-ready', cardPayload())
+  })
+})
+
 watch(
   [layoutId, () => draft.value.texts],
   () => {
-    emit('update:card', {
-      layout: layoutId.value,
-      // 深拷贝：draft 里的对象是响应式的，直接传出去会被外部改到
-      texts: JSON.parse(JSON.stringify(draft.value.texts)) as CardTextItem[],
-    })
-    if (skipFinishDirty) {
-      skipFinishDirty = false
-      return
-    }
+    // mount 时应用默认版式不算改动
+    if (!cardReady) return
     if (finalized.value) finishDirty.value = true
+    emit('update:card', cardPayload())
   },
-  { deep: true, immediate: true }
+  { deep: true }
 )
 
 /** 签名在不在版式里（不在就用户自己加） */
@@ -612,11 +639,104 @@ watch(() => props.imageUrl, async (u) => {
   renderPreview()
 })
 
+/**
+ * ⚠️ 2026-12-08 修：initialTexts 以前**只在 setup 读一次** ——
+ *   页面层换文案（点 Message ideas / Write it for me）卡面纹丝不动，
+ *   用户以为按钮坏了。现在跟着变：
+ *   - 同 kind 已存在 → **只改字**，位置/字号/颜色不动（旧卡的精确位置必须保住）
+ *   - 没有这个 kind → 追加一条（邀请函的「日期地点」层就是这么进来的）
+ */
+watch(
+  () => props.initialTexts,
+  (next) => {
+    const list = (next || []) as CardTextItem[]
+    let changed = false
+    // 表单里把「名字/留言/日期地点」清空了 → 卡面上对应那条也要清掉
+    // （只处理这三类；签名是用户在卡上加的，不归表单管）
+    const managed: CardTextItem['kind'][] = props.format === 'invite'
+      ? ['name', 'message', 'title']
+      : ['name', 'message']
+    for (const kind of managed) {
+      if (list.some(i => (i.kind || 'message') === kind)) continue
+      const hit = draft.value.texts.find(t => t.kind === kind)
+      if (hit && hit.text) { updateText(hit.id, { text: '' }); changed = true }
+    }
+    if (!list.length) {
+      if (changed) nextTick(() => { renderPreview(); pushHistory() })
+      return
+    }
+    for (const inc of list) {
+      const kind = (inc.kind || 'message') as CardTextItem['kind']
+      const text = String(inc.text || '')
+      const hit = draft.value.texts.find(t => t.kind === kind)
+      if (hit) {
+        if (hit.text !== text) { updateText(hit.id, { text }); changed = true }
+        continue
+      }
+      const item = addText(kind, text)
+      updateText(item.id, {
+        x: inc.x ?? item.x,
+        y: inc.y ?? item.y,
+        size: inc.size ?? item.size,
+        color: inc.color ?? item.color,
+        align: inc.align ?? item.align,
+        font: inc.font ?? item.font,
+        rotate: inc.rotate ?? 0,
+      })
+      changed = true
+    }
+    if (changed) nextTick(() => { renderPreview(); pushHistory() })
+  },
+  { deep: true },
+)
+
+/**
+ * ⚠️ 2026-12-08 修：换候选图 / Try again 之后 cardId 变了，但 finalized /
+ *   finishDirty 没重置 → 新卡一打开 Finish 按钮就卡在「Saved to your creations」。
+ */
+watch(() => props.cardId, () => {
+  finalized.value = false
+  finishDirty.value = false
+  finishError.value = ''
+  linkCopied.value = false
+  error.value = ''
+  // 新卡 = 新的 Undo 起点（字和版式保留，用户不用重填）
+  nextTick(() => {
+    history.value = [snapshot()]
+    histIdx.value = 0
+    histReady = true
+    measureHot()
+    // 新卡的初始状态重新报基线（页面层据此重置保存状态）
+    emit('card-ready', cardPayload())
+  })
+})
+
+/** 拖完一次 → 存一个 Undo 快照（否则拖字没法撤销） */
+watch(dragging, (cur, prev) => {
+  if (prev && !cur) pushHistory()
+})
+
+/** 点了一下文字（没拖）→ 把焦点送到对应输入框 */
+watch(tapSeq, () => {
+  if (lastTapId.value) focusField(lastTapId.value)
+})
+
+/** 文字/字体/尺寸变了都要重量命中层（它要盖住实际文字） */
+watch(
+  [() => draft.value.texts, fontsReady, () => draft.value.specId],
+  () => { nextTick(measureHot) },
+  { deep: true },
+)
+onMounted(() => { nextTick(measureHot) })
+
 function labelOf(kind: CardTextItem['kind']) {
+  // 邀请函的 title 层装的是「日期地点」，别让用户看到 "Heading"
+  if (kind === 'title' && props.format === 'invite') return 'Date & place'
   return { name: 'Their name', message: 'Your message', signature: 'Signature', title: 'Heading' }[kind]
 }
 
 function placeholderOf(kind: CardTextItem['kind']) {
+  if (kind === 'title' && props.format === 'invite') return 'e.g. Sat 14 June, 3pm, at our house'
   return {
     name: 'e.g. Margaret',
     message: 'Your message…',
@@ -625,13 +745,49 @@ function placeholderOf(kind: CardTextItem['kind']) {
   }[kind]
 }
 
-/** 文字命中层的位置（用同样的相对坐标） */
+/** 每个字段的字符上限（超过就截断，避免小字号也放不下） */
+function maxLenOf(kind: CardTextItem['kind']) {
+  return { name: 40, message: 240, signature: 60, title: 120 }[kind] ?? 240
+}
+
+/** 文字命中层的位置（用同样的相对坐标）+ 按实际文字大小撑开（好点、好拖） */
+const panelEl = ref<HTMLElement | null>(null)
+const hotBoxes = ref<Record<string, { w: number; h: number }>>({})
+
+function measureHot() {
+  if (!import.meta.client) return
+  const c = previewCanvas.value
+  const cssW = c ? (parseFloat(c.style.width) || c.clientWidth || 560) : 560
+  const cssH = Math.round((cssW * spec.value.height) / spec.value.width)
+  const next: Record<string, { w: number; h: number }> = {}
+  for (const t of draft.value.texts) {
+    const box = measureTextBox(t, cssW)
+    // 没字的时候也要有个能点的小块（否则空字段点不到）
+    const w = Math.max(box.w, 56) + 20
+    const h = Math.max(box.h, 24) + 14
+    next[t.id] = { w: (w / cssW) * 100, h: (h / cssH) * 100 }
+  }
+  hotBoxes.value = next
+}
+
 function hotStyle(t: CardTextItem) {
+  const box = hotBoxes.value[t.id]
   return {
     left: `${t.x * 100}%`,
     top: `${t.y * 100}%`,
+    width: box ? `${box.w}%` : 'auto',
+    height: box ? `${box.h}%` : 'auto',
     transform: `translate(-50%, -50%) rotate(${t.rotate || 0}deg)`,
   }
+}
+
+/** 点文字 → 跳到右边对应的输入框（提示语说的 "Tap it to edit the words"） */
+function focusField(id: string) {
+  if (!import.meta.client) return
+  const el = panelEl.value?.querySelector<HTMLElement>(`[data-text-id="${CSS?.escape ? CSS.escape(id) : id}"]`)
+  if (!el) return
+  el.focus()
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.select()
 }
 
 async function doDownload() {
@@ -834,6 +990,8 @@ async function doPdf() {
   background: #fff;
   box-shadow: 0 24px 50px -26px rgba(42, 36, 32, 0.45);
 }
+/* 命中层和 canvas 共用的定位容器：不能有 padding，否则百分比会偏 */
+.ck-comp__canvas-wrap { position: relative; }
 .ck-comp__canvas {
   display: block;
   max-width: 100%;
@@ -855,14 +1013,27 @@ async function doPdf() {
   opacity: 0;
   transition: opacity 0.15s ease;
   white-space: nowrap;
+  /* ⚠️ 触屏拖字必须关掉浏览器默认的滚动/缩放手势，否则一按就被页面滚动抢走 */
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
 }
 .ck-comp__paper:hover .ck-comp__hot { opacity: 1; }
+.ck-comp__hot:focus-visible { opacity: 1; outline: 2px solid var(--ck-coral, #c8543d); }
+/* ⚠️ 触屏没有 hover —— 以前手柄永远 opacity:0，手机用户根本看不到能拖/能点。
+   但常显的字段名会压在卡面文字上（看起来像重影），所以触屏只留淡虚线框。 */
+@media (hover: none) {
+  .ck-comp__hot { opacity: 0.35; }
+  .ck-comp__hot-label { display: none; }
+}
 .ck-comp__hot:active { cursor: grabbing; }
 .ck-comp__hot-label { pointer-events: none; }
 
 .ck-comp__loading {
   position: absolute;
-  inset: 0.75rem;
+  inset: 0;
   display: grid;
   place-items: center;
   border-radius: 0.25rem;
@@ -943,6 +1114,12 @@ async function doPdf() {
   padding: 0.1rem 0.25rem;
 }
 .ck-field__del:hover { color: #c8543d; }
+.ck-field__count {
+  margin: 0;
+  align-self: flex-end;
+  font-size: 0.72rem;
+  color: #a39689;
+}
 /* ---------- 版式选择 ---------- */
 .ck-layouts {
   display: grid;

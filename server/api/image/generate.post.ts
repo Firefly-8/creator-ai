@@ -47,7 +47,9 @@ export default defineEventHandler(async (event) => {
       String(body.scenario),
       String(body?.style || ''),
       String(body?.name || ''),
-      String(body?.extra || ''),
+      // 邀请函的「日期地点」要印在卡面上（客户端有 title 文字层），
+      // 不能进 prompt —— 画面里有字必翻车，而且会和卡面文字重复。
+      body?.formatClause === 'invite' ? '' : String(body?.extra || ''),
       // 卡片格式的 prompt 微调。只接受受控常量，防止客户端注入任意 prompt 片段。
       body?.formatClause === 'invite' ? 'a clean flat invitation artwork, space at the bottom for event details'
         : body?.formatClause === 'card' ? 'an inside-page illustration for a folded greeting card, centred composition, calm background for lettering'
@@ -172,6 +174,13 @@ export default defineEventHandler(async (event) => {
 
     // 6. 处理图片结果（下载到 R2）
     const imagePaths = await processImageResult(result, event)
+
+    // ⚠️ 2026-12-08：模型一张图都没给（审核拦掉 / 返回空）时，
+    //   以前是 200 + images: [] → 前端进空编辑相、额度照扣不退。
+    //   现在直接抛错，走下面的 catch：退额度 + 记失败 + 500。
+    if (!imagePaths.length) {
+      throw new Error('The model returned no image')
+    }
 
     // 每张图一条记录 + 一个签名 URL
     //    ⚠️ 前端要的是数组 { images: [...] }，以前只返回单个 imageUrl，

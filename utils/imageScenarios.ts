@@ -726,6 +726,14 @@ export function buildScenarioPrompt(
     .replace(/\{style\}/g, style.prompt)
     .replace(/\{extra\}/g, extra.trim() || subject)
 
+  // ⚠️ 2026-12-08：24 个模板里**没有一个**用到 {extra} —— 「A little detail」
+  //   /「When & where」这个输入框以前被完全丢掉（用户写了什么都不会进画面）。
+  //   现在没有占位符的场景也把这段细节拼进去；限长 + 压平空白，避免注入长文本。
+  if (!scenario.template.includes('{extra}') && extra.trim()) {
+    const detail = extra.trim().replace(/\s+/g, ' ').slice(0, 120)
+    prompt += `, also featuring: ${detail}`
+  }
+
   // 自由创作场景没填内容时给个能看懂的兜底，别让用户对着空图发呆
   if (scenario.id === 'free' && !name.trim() && !extra.trim()) {
     prompt = 'A beautiful scenic landscape, {style}, serene atmosphere, rich colors, high detail'
