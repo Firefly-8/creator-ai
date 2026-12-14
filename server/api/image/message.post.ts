@@ -15,6 +15,8 @@ import { CARD_MESSAGE_PROMPT, sanitizeCardMessage } from '../../prompts'
 import { getScenario } from '../../../utils/imageScenarios'
 import { consumeDailyQuota, refundDailyQuota } from '../../utils/daily-usage'
 import { recordGenerationFailure } from '../../utils/failure-monitor'
+import { envBool } from '../../utils/env'
+import { retrieveCardMessageExamples } from '../../rag'
 
 export default defineEventHandler(async (event) => {
   const auth = event.context.auth
@@ -38,6 +40,22 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 503, statusMessage: 'Message service is not configured' })
   }
 
+  // F1 · 检索增强：同场景的优质祝词做 few-shot
+  //
+  // ⚠️ 语料现状：预置 46 条（15 个场景），真实用户留言 ≈ 0（生产 0 / staging 8 条测试数据）。
+  //    也就是说这条链路**通了，但检索质量还谈不上** —— 每个场景只有 3~4 条候选。
+  //    开关默认开，可以用 env `RAG_CARD_MESSAGES=0` 关掉做前后对比。
+  //    详见 docs/rag-llm-practice-plan.md 的 F1 一节。
+  const examples = envBool(event, 'RAG_CARD_MESSAGES', true)
+    ? retrieveCardMessageExamples({
+        scenarioId: scenario.id,
+        label: scenario.label,
+        desc: scenario.desc,
+        extra,
+        excludeName: name,
+      }).map((e) => e.text)
+    : []
+
   let message = ''
   try {
     // 统一封装：内部负责鉴权头、错误码归一、token/延迟落 llm_calls
@@ -53,8 +71,7 @@ export default defineEventHandler(async (event) => {
         occasionDesc: scenario.desc,
         name,
         extra,
-        // examples: 留空。RAG 的 few-shot 入口已经留好，但真实用户留言实测只有 8 条，
-        // 现在打开检索没有意义（见 docs/rag-llm-practice-plan.md）。
+        examples,
       }),
       model: CARD_MESSAGE_PROMPT.model,
       temperature: CARD_MESSAGE_PROMPT.temperature,

@@ -36,7 +36,14 @@ export const CARD_MESSAGE_EXAMPLE_HEADER =
 
 export const CARD_MESSAGE_PROMPT = {
   id: 'card-message',
-  version: '1.0.0',
+  /**
+   * 1.0.0 — 抽出版本化，few-shot 恒为空
+   * 1.1.0 — 打开检索增强：注入同场景 top-3 示例（`server/rag/cardMessages.ts`）
+   *
+   * 版本号会落进 `llm_calls.prompt_version`，所以「打开示例之后输出变好了吗」
+   * 可以按版本对比，而不是凭感觉。
+   */
+  version: '1.1.0',
   model: 'MiniMax-M3',
   temperature: 0.8,
   maxTokens: 120,
